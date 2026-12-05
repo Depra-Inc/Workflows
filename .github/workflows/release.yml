@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+        required: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: package-version-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      DRY_RUN: ${{ inputs.dry_run }}
+      REGISTRY: https://depra.org/npm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check release
+        id: plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const PREVIEW = /^(\d+\.\d+\.\d+)-pre\.\d+$/;
+
+            function replaceVersion(text, from, to) {
+              const pattern = /("version"\s*:\s*")([^"]*)(")/g;
+              const matches = [...text.matchAll(pattern)];
+              if (matches.length !== 1 || matches[0][2] !== from) {
+                throw new Error(`Expected exactly one "version": "${from}" line in package.json.`);
+              }
+              return text.replace(pattern, (_, head, __, tail) => `${head}${to}${tail}`);
+            }
+
+            async function fetchVersions(registry, name) {
+              const response = await fetch(`${registry}/${encodeURIComponent(name).replace(/^%40/, '@')}`);
+              if (response.status === 404) {
+                return [];
+              }
+              if (!response.ok) {
+                throw new Error(`Registry answered ${response.status} for ${name}.`);
+              }
+              const data = await response.json();
+              return Object.keys(data.versions ?? {});
+            }
+
+            function checkRelease(manifest, published) {
+              const match = PREVIEW.exec(String(manifest.version ?? ''));
+              if (!match) {
+                return { error: `package.json has version ${manifest.version}, which is not a preview. Release turns X.Y.Z-pre.N into X.Y.Z; publish a preview first or set the version by hand.` };
+              }
+              const stable = match[1];
+              if (published.includes(stable)) {
+                return { error: `${manifest.name} ${stable} is already published. Raise the version in package.json and publish a new preview first.` };
+              }
+              const previews = Object.entries(manifest.dependencies ?? {}).filter(([, version]) => /-pre\b/.test(String(version)));
+              if (previews.length > 0) {
+                const list = previews.map(([name, version]) => `${name} ${version}`).join(', ');
+                return { error: `Dependencies still use preview versions: ${list}. Release those packages and update package.json first.` };
+              }
+              return { version: stable };
+            }
+
+            function summary(lines) {
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+              }
+            }
+
+            function refuse(reason) {
+              summary(['### Release was not prepared', '', reason]);
+              core.setFailed(reason);
+            }
+
+            async function main() {
+              const dryRun = process.env.DRY_RUN !== 'false';
+              const defaultBranch = context.payload.repository?.default_branch || 'main';
+              if (!context.ref.startsWith('refs/heads/')) {
+                return refuse('Release runs only from the branch of an open pull request. Pick it in "Use workflow from".');
+              }
+              const branch = context.ref.slice('refs/heads/'.length);
+              if (branch === defaultBranch || branch === 'main') {
+                return refuse(`Release does not run from ${branch}. Pick the branch of your pull request in "Use workflow from".`);
+              }
+
+              const pulls = await github.rest.pulls.list({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                head: `${context.repo.owner}:${branch}`,
+                base: defaultBranch,
+              });
+              if (pulls.data.length === 0) {
+                return refuse(`Branch ${branch} has no open pull request into ${defaultBranch}. Open the pull request first.`);
+              }
+
+              const text = fs.readFileSync('package.json', 'utf8');
+              const manifest = JSON.parse(text.replace(/^﻿/, ''));
+              const published = await fetchVersions(process.env.REGISTRY, manifest.name);
+              const result = checkRelease(manifest, published);
+              if (result.error) {
+                return refuse(result.error);
+              }
+
+              core.setOutput('name', manifest.name);
+              core.setOutput('previous', manifest.version);
+              core.setOutput('version', result.version);
+              core.notice(`${manifest.name}: ${manifest.version} -> ${result.version}${dryRun ? ' (dry run)' : ''}`);
+
+              if (dryRun) {
+                summary([
+                  '### Release dry run',
+                  '',
+                  `Package: \`${manifest.name}\``,
+                  `Pull request: #${pulls.data[0].number}`,
+                  `Version change: \`${manifest.version}\` → \`${result.version}\``,
+                  'A real run would commit this version to the branch. Merge and publishing stay manual.',
+                ]);
+                return;
+              }
+              fs.writeFileSync('package.json', replaceVersion(text, manifest.version, result.version));
+            }
+
+            await main();
+
+      - name: Commit version
+        if: env.DRY_RUN == 'false'
+        env:
+          NAME: ${{ steps.plan.outputs.name }}
+          PREVIOUS: ${{ steps.plan.outputs.previous }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json
+          git commit -m "Bump version from ${PREVIOUS} to ${VERSION}"
+          git push origin "HEAD:refs/heads/${BRANCH}"
+          {
+            echo '### Release prepared'
+            echo ''
+            echo "\`${NAME}\` version is now \`${VERSION}\`. Merge the pull request to publish it from main."
+          } >> "$GITHUB_STEP_SUMMARY"
