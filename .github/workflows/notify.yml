@@ -1,0 +1,79 @@
+name: Notify
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        type: string
+        required: true
+      package_name:
+        type: string
+        required: true
+      package_version:
+        type: string
+        required: true
+      sha:
+        type: string
+        default: ''
+        required: false
+    secrets:
+      discord_webhook:
+        required: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Notify Discord
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.discord_webhook }}
+          KIND: ${{ inputs.kind }}
+          NAME: ${{ inputs.package_name }}
+          VERSION: ${{ inputs.package_version }}
+          SHA: ${{ inputs.sha || github.sha }}
+        with:
+          script: |
+            const ICONS = { preview: '<:preview:1578822602586325173>', release: '<:release:1578822576954802407>' };
+
+            function buildCard(payload, env, branch, kind) {
+              const icon = ICONS[kind];
+              const repository = payload.repository;
+              const sender = payload.sender;
+              const branchUrl = `${repository.html_url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`;
+              return {
+                allowed_mentions: { parse: [] },
+                embeds: [{
+                  title: `${env.NAME} ${env.VERSION}`,
+                  url: `${repository.html_url}/commit/${env.SHA}`,
+                  color: kind === 'release' ? 0x2F9E44 : 0x868E96,
+                  description: `${icon ? `${icon} ` : ''}**${kind === 'release' ? 'Release' : 'Preview'}** · [${repository.name}](${repository.html_url}) · [${branch}](${branchUrl})`,
+                  footer: sender ? { text: sender.login, icon_url: sender.avatar_url } : undefined,
+                }],
+              };
+            }
+
+            async function main() {
+              const webhook = process.env.DISCORD_WEBHOOK;
+              if (!webhook) {
+                core.warning('The Discord webhook secret is not set, the card was not sent.');
+                return;
+              }
+              const branch = context.ref.replace(/^refs\/heads\//, '');
+              const card = buildCard(context.payload, process.env, branch, process.env.KIND);
+              try {
+                const response = await fetch(webhook, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(card),
+                });
+                if (!response.ok) {
+                  core.warning(`Discord answered ${response.status}, the card was not sent.`);
+                }
+              } catch (error) {
+                core.warning(`Could not send the Discord card: ${error.message}`);
+              }
+            }
+
+            await main();

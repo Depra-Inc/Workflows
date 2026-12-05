@@ -1,0 +1,225 @@
+name: Preview
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+        required: false
+    secrets:
+      node_auth_token:
+        required: true
+      discord_webhook:
+        required: false
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: package-version-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
+    env:
+      DRY_RUN: ${{ inputs.dry_run }}
+      REGISTRY: https://depra.org/npm
+      REGISTRY_HOST: depra.org
+      NPM_AUTH_TOKEN: ${{ secrets.node_auth_token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute version
+        id: plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-pre\.(\d+))?$/;
+
+            function parse(version) {
+              const match = VERSION.exec(String(version ?? '').trim());
+              if (!match) {
+                return null;
+              }
+              return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre: match[4] === undefined ? null : Number(match[4]) };
+            }
+
+            function base(version) {
+              return `${version.major}.${version.minor}.${version.patch}`;
+            }
+
+            function format(version) {
+              return version.pre === null ? base(version) : `${base(version)}-pre.${version.pre}`;
+            }
+
+            function compare(a, b) {
+              for (const key of ['major', 'minor', 'patch']) {
+                if (a[key] !== b[key]) {
+                  return a[key] - b[key];
+                }
+              }
+              if (a.pre === b.pre) {
+                return 0;
+              }
+              if (a.pre === null) {
+                return 1;
+              }
+              if (b.pre === null) {
+                return -1;
+              }
+              return a.pre - b.pre;
+            }
+
+            function computePreview(current, published) {
+              const version = parse(current);
+              if (!version) {
+                return { error: `package.json has version "${current}", expected X.Y.Z or X.Y.Z-pre.N.` };
+              }
+              const known = published.map(parse).filter(Boolean);
+              const stable = known.filter((other) => other.pre === null).sort(compare);
+              const latest = stable.length > 0 ? stable[stable.length - 1] : null;
+              let next = { ...version, pre: null };
+              if (latest) {
+                const bumped = { ...latest, patch: latest.patch + 1 };
+                if (compare(bumped, next) > 0) {
+                  next = bumped;
+                }
+              }
+              const previews = known.filter((other) => other.pre !== null && base(other) === base(next)).map((other) => other.pre);
+              const lowest = previews.length > 0 ? Math.max(...previews) + 1 : 1;
+              next.pre = version.pre !== null && base(version) === base(next) && version.pre >= lowest ? version.pre : lowest;
+              return { version: format(next) };
+            }
+
+            function replaceVersion(text, from, to) {
+              const pattern = /("version"\s*:\s*")([^"]*)(")/g;
+              const matches = [...text.matchAll(pattern)];
+              if (matches.length !== 1 || matches[0][2] !== from) {
+                throw new Error(`Expected exactly one "version": "${from}" line in package.json.`);
+              }
+              return text.replace(pattern, (_, head, __, tail) => `${head}${to}${tail}`);
+            }
+
+            async function fetchVersions(registry, name) {
+              const response = await fetch(`${registry}/${encodeURIComponent(name).replace(/^%40/, '@')}`);
+              if (response.status === 404) {
+                return [];
+              }
+              if (!response.ok) {
+                throw new Error(`Registry answered ${response.status} for ${name}.`);
+              }
+              const data = await response.json();
+              return Object.keys(data.versions ?? {});
+            }
+
+            function summary(lines) {
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+              }
+            }
+
+            function refuse(reason) {
+              summary(['### Preview was not published', '', reason]);
+              core.setFailed(reason);
+            }
+
+            async function main() {
+              const dryRun = process.env.DRY_RUN !== 'false';
+              const defaultBranch = context.payload.repository?.default_branch || 'main';
+              if (!context.ref.startsWith('refs/heads/')) {
+                return refuse('Preview runs only from a feature branch. Pick your branch in "Use workflow from".');
+              }
+              const branch = context.ref.slice('refs/heads/'.length);
+              if (branch === defaultBranch || branch === 'main') {
+                return refuse(`Preview does not run from ${branch}. Pick your feature branch in "Use workflow from".`);
+              }
+
+              const text = fs.readFileSync('package.json', 'utf8');
+              const manifest = JSON.parse(text.replace(/^﻿/, ''));
+              const published = await fetchVersions(process.env.REGISTRY, manifest.name);
+              const result = computePreview(manifest.version, published);
+              if (result.error) {
+                return refuse(result.error);
+              }
+              if (published.includes(result.version)) {
+                return refuse(`${manifest.name} ${result.version} is already published.`);
+              }
+              if (!dryRun && !process.env.NPM_AUTH_TOKEN) {
+                return refuse('The NPM_AUTH_TOKEN secret is not set in this repository.');
+              }
+
+              const bump = result.version !== manifest.version;
+              core.setOutput('name', manifest.name);
+              core.setOutput('version', result.version);
+              core.setOutput('previous', manifest.version);
+              core.setOutput('bump', String(bump));
+              core.notice(`${manifest.name}: ${manifest.version} -> ${result.version}${dryRun ? ' (dry run)' : ''}`);
+
+              if (dryRun) {
+                summary([
+                  '### Preview dry run',
+                  '',
+                  `Package: \`${manifest.name}\``,
+                  `Version in package.json: \`${manifest.version}\``,
+                  `Version to publish: \`${result.version}\``,
+                  bump
+                    ? 'A real run would commit this version to the branch, publish it with the `preview` tag and post a card to Discord.'
+                    : 'A real run would publish this version as is with the `preview` tag and post a card to Discord.',
+                ]);
+                return;
+              }
+              if (bump) {
+                fs.writeFileSync('package.json', replaceVersion(text, manifest.version, result.version));
+              }
+            }
+
+            await main();
+
+      - name: Commit version
+        id: commit
+        if: env.DRY_RUN == 'false'
+        env:
+          BUMP: ${{ steps.plan.outputs.bump }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [ "$BUMP" = "true" ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add package.json
+            git commit -m "[v${VERSION}] Bump version"
+            git push origin "HEAD:refs/heads/${BRANCH}"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        if: env.DRY_RUN == 'false'
+        env:
+          NAME: ${{ steps.plan.outputs.name }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          printf '//%s/:_authToken=${NPM_AUTH_TOKEN}\n' "$REGISTRY_HOST" > "$RUNNER_TEMP/.npmrc"
+          NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc" npm publish --tag preview --registry "$REGISTRY"
+          rm -f "$RUNNER_TEMP/.npmrc"
+          {
+            echo '### Preview published'
+            echo ''
+            echo "\`${NAME}\` \`${VERSION}\` is published with the \`preview\` tag."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  notify:
+    needs: preview
+    if: ${{ !inputs.dry_run }}
+    uses: ./.github/workflows/notify.yml
+    secrets:
+      discord_webhook: ${{ secrets.discord_webhook }}
+    with:
+      kind: preview
+      package_name: ${{ needs.preview.outputs.name }}
+      package_version: ${{ needs.preview.outputs.version }}
+      sha: ${{ needs.preview.outputs.sha }}
